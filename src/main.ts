@@ -1,224 +1,185 @@
-import { Plugin, TAbstractFile } from 'obsidian';
+import { Plugin, Platform, TAbstractFile, Notice } from 'obsidian';
 import { around } from 'monkey-around';
 import { DEFAULT_SETTINGS, FolderLimitSettings, FolderLimitSettingTab } from './settings';
+import { ExplorerWindow, folderFromArg, VirtualItem } from './explorer-window';
+import { LegacyLimit } from './legacy-limit';
 
-/**
- * Interface representing Obsidian's internal PathVirtualElement.
- * This is used by the file explorer's virtual list renderer.
- */
-interface PathVirtualElement {
-	file: TAbstractFile;
-	info?: {
-		hidden?: boolean;
-		[key: string]: unknown;
-	};
-	[key: string]: unknown;
-}
+type ExplorerView = { containerEl: HTMLElement; requestSort?: () => void };
+type SortFn = (this: ExplorerView, ...args: unknown[]) => VirtualItem[];
+type RevealFn = (this: ExplorerView, ...args: unknown[]) => unknown;
+type ExplorerProto = { getSortedFolderItems?: SortFn; revealInFolder?: RevealFn };
+type Session = { legacy: LegacyLimit; scroll: ExplorerWindow | null };
 
 export default class FolderLimitPlugin extends Plugin {
-	settings!: FolderLimitSettings;
-	// Tracks whether a user has explicitly chosen to "show all files" for a specific folder path.
-	folderStates: Record<string, boolean> = {}; 
-	fileExplorerPatched = false;
+    settings: FolderLimitSettings = { ...DEFAULT_SETTINGS };
+    private views = new Map<ExplorerView, Session>();
+    private patches = new Map<ExplorerProto, () => void>();
+    private expanded = new Set<string>();
+    private disposed = false;
+    private warned = false;
 
-	async onload() {
-		await this.loadSettings();
-		this.addSettingTab(new FolderLimitSettingTab(this.app, this));
+    private get scrollEnabled() { return !Platform.isMobile && this.settings.scrollInsideFolders; }
 
-		this.app.workspace.onLayoutReady(() => {
-			this.initPatch();
-		});
+    async onload() {
+        const raw = await this.loadData() as Partial<FolderLimitSettings> | null;
+        this.settings = { ...DEFAULT_SETTINGS, ...raw };
+        if (!Number.isSafeInteger(this.settings.limit) || this.settings.limit < 1) this.settings.limit = 5;
+        this.addSettingTab(new FolderLimitSettingTab(this.app, this));
+        this.app.workspace.onLayoutReady(() => this.initPatch());
+        this.registerEvent(this.app.workspace.on('layout-change', () => this.initPatch()));
+        this.registerEvent(this.app.workspace.on('file-open', file => {
+            if (!file) return;
+            for (const session of this.views.values()) session.scroll?.reveal(file.path);
+        }));
+        this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+            if (!file || !('children' in file)) return;
+            const sessions = [...this.views.values()].flatMap(v => v.scroll ? [v.scroll] : []);
+            const tracked = sessions.filter(s => s.model.state(file.path));
+            const isExpanded = this.scrollEnabled ? !!tracked[0]?.model.isExpanded(file.path) : this.expanded.has(file.path);
+            if (this.scrollEnabled && !tracked.length) return;
+            menu.addItem(item => item.setTitle(isExpanded ? 'Show less files' : 'Show all files')
+                .setIcon(isExpanded ? 'minimize' : 'maximize').onClick(() => {
+                    if (this.scrollEnabled) {
+                        for (const s of tracked) {
+                            if (s.model.isExpanded(file.path) === isExpanded) s.model.toggleAll(file.path);
+                            s.request();
+                        }
+                    } else {
+                        if (isExpanded) this.expanded.delete(file.path);
+                        else this.expanded.add(file.path);
+                        this.triggerSort();
+                    }
+                }));
+        }));
+        // Retain the delayed file-explorer fallback on mobile.
+        const interval = window.setInterval(() => {
+            if (this.disposed || this.patches.size) window.clearInterval(interval);
+            else this.initPatch();
+        }, 1000);
+        this.registerInterval(interval);
+    }
 
-		this.registerContextMenu();
+    private otherPluginActive(): boolean {
+        const app = this.app as unknown as { plugins?: { getPlugin?: (id: string) => unknown } };
+        return !!app.plugins?.getPlugin?.('folder-scroll-window');
+    }
 
-		this.registerEvent(
-			this.app.workspace.on('layout-change', () => {
-				this.initPatch();
-			})
-		);
+    private configure(view: ExplorerView, session: Session): boolean {
+        if (this.scrollEnabled && !session.scroll) {
+            session.legacy.clear();
+            session.scroll = new ExplorerWindow(view.containerEl, this.settings.limit, () => view.requestSort?.(),
+                () => this.settings.chainAtEdges, () => this.settings.showScrollbar);
+            const file = this.app.workspace.getActiveFile();
+            if (file) session.scroll.reveal(file.path);
+            return true;
+        }
+        if (!this.scrollEnabled && session.scroll) {
+            session.scroll.dispose();
+            session.scroll = null;
+            return true;
+        }
+        return false;
+    }
 
-		// Fallback for mobile: repeatedly try to patch the file explorer until it succeeds.
-		// Obsidian mobile often defers initialization of views.
-		const patchInterval = window.setInterval(() => {
-			if (this.fileExplorerPatched) {
-				window.clearInterval(patchInterval);
-			} else {
-				this.initPatch();
-			}
-		}, 1000);
-		this.registerInterval(patchInterval);
-	}
+    private initPatch() {
+        if (this.disposed) return;
+        if (this.otherPluginActive()) {
+            this.clearPatches();
+            if (!this.warned) {
+                this.warned = true;
+                new Notice('Disable the separate Folder Scroll plugin before using Folder Limit.');
+            }
+            return;
+        }
+        const active = new Set<ExplorerView>();
+        for (const leaf of this.app.workspace.getLeavesOfType('file-explorer')) {
+            const view = leaf.view as unknown as ExplorerView;
+            const proto = Object.getPrototypeOf(view) as ExplorerProto;
+            if (!view.containerEl || typeof proto.getSortedFolderItems !== 'function') continue;
+            active.add(view);
+            let session = this.views.get(view);
+            const isNew = !session;
+            if (!session) {
+                session = { legacy: new LegacyLimit(), scroll: null };
+                this.views.set(view, session);
+            }
+            const changed = this.configure(view, session);
+            if (!this.patches.has(proto)) {
+                const views = this.views;
+                const limit = () => this.settings.limit;
+                const expanded = this.expanded;
+                const undo = around(proto as { getSortedFolderItems: SortFn }, {
+                    getSortedFolderItems(old: SortFn) {
+                        return function(this: ExplorerView, ...args: unknown[]) {
+                            const current = views.get(this);
+                            if (!current) return old.apply(this, args);
+                            const path = folderFromArg(args[0]);
+                            const projector = current.scroll ?? current.legacy;
+                            if (path) projector.restore(path);
+                            const original = old.apply(this, args);
+                            try {
+                                return current.scroll ? current.scroll.project(original, path)
+                                    : current.legacy.project(original, path, limit(), expanded);
+                            } catch (error) {
+                                console.warn('Folder Limit: failed to process folder items', error);
+                                return original;
+                            }
+                        };
+                    },
+                });
+                let undoReveal: (() => void) | null = null;
+                if (typeof proto.revealInFolder === 'function') {
+                    undoReveal = around(proto as { revealInFolder: RevealFn }, {
+                        revealInFolder(old: RevealFn) {
+                            return function(this: ExplorerView, ...args: unknown[]) {
+                                const first = args[0] as TAbstractFile | string | undefined;
+                                const path = typeof first === 'string' ? first : first?.path;
+                                if (path) views.get(this)?.scroll?.reveal(path);
+                                return old.apply(this, args);
+                            };
+                        },
+                    });
+                }
+                this.patches.set(proto, () => { undoReveal?.(); undo(); });
+            }
+            if (isNew || changed) view.requestSort?.();
+            else session.scroll?.refresh();
+        }
+        for (const [view, session] of this.views) {
+            if (!active.has(view)) {
+                session.scroll?.dispose();
+                session.legacy.clear();
+                this.views.delete(view);
+            }
+        }
+    }
 
-	initPatch() {
-		if (this.fileExplorerPatched) return;
-		if (this.patchFileExplorer()) {
-			this.triggerSort();
-		}
-	}
+    private triggerSort() {
+        for (const [view, session] of this.views) {
+            if (session.scroll) session.scroll.setLimit(this.settings.limit);
+            else view.requestSort?.();
+        }
+    }
 
-	onunload() {
-		// The patch is automatically removed because we used this.register(around(...))
-		// Trigger a sort so the file explorer redraws and unhides any previously limited files.
-		this.triggerSort();
-	}
+    onunload() {
+        this.disposed = true;
+        this.clearPatches();
+    }
 
-	/**
-	 * Registers a native context menu item on folders.
-	 * This completely avoids brittle DOM manipulation and MutationObservers.
-	 */
-	registerContextMenu() {
-		this.registerEvent(
-			this.app.workspace.on('file-menu', (menu, file) => {
-				// We only add this toggle to folders
-				if (!file || !('children' in file)) return;
-				
-				const isExpanded = this.folderStates[file.path];
-				
-				menu.addItem((item) => {
-					item
-						.setTitle(isExpanded ? "Show less files" : "Show all files")
-						.setIcon(isExpanded ? "minimize" : "maximize")
-						.onClick(() => {
-							// Toggle the explicit visibility state for this specific folder
-							this.folderStates[file.path] = !isExpanded;
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-							(window as unknown as { folderLimitPluginStates: Record<string, boolean> }).folderLimitPluginStates = this.folderStates;
-							this.triggerSort();
-						});
-				});
-			})
-		);
-	}
+    private clearPatches() {
+        for (const undo of this.patches.values()) undo();
+        this.patches.clear();
+        for (const [view, session] of this.views) {
+            session.scroll?.dispose();
+            session.legacy.clear();
+            view.requestSort?.();
+        }
+        this.views.clear();
+    }
 
-	/**
-	 * Retrieves the active File Explorer view instance.
-	 */
-	getFileExplorerView() {
-		const leaves = this.app.workspace.getLeavesOfType('file-explorer');
-		if (leaves.length > 0) {
-			// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- Obsidian API is untyped
-			return (leaves[0] as unknown as { view: unknown }).view;
-		}
-		return null;
-	}
-
-	/**
-	 * Safely patches the FileExplorerView to intercept file list sorting.
-	 * This prevents the virtual list scrolling glitch caused by simple CSS hiding.
-	 * Returns true if successfully patched.
-	 */
-	patchFileExplorer(): boolean {
-		if (this.fileExplorerPatched) return true;
-		
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-		const view = this.getFileExplorerView();
-		if (!view) return false;
-
-		// Ensure we are patching the real view prototype, not a mobile placeholder
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Obsidian API is untyped
-		const proto = Object.getPrototypeOf(view);
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-		if (typeof proto.getSortedFolderItems !== 'function') {
-			return false;
-		}
-
-		this.register(
-			around(proto, {
-				// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type -- Obsidian API is untyped
-				getSortedFolderItems(old: Function) {
-					return function (this: unknown, ...args: unknown[]) {
-						// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- Obsidian API is untyped
-						const sortedChildren: PathVirtualElement[] = old.call(this, ...args);
-						
-						if (!sortedChildren || sortedChildren.length === 0) {
-							return sortedChildren;
-						}
-
-						try {
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-							let folderPath = '';
-							const arg0 = args[0] as { file?: { path: string }, path?: string };
-							if (sortedChildren[0]?.file?.parent) {
-								folderPath = sortedChildren[0].file.parent.path;
-							} else if (arg0?.file?.path) {
-								folderPath = arg0.file.path;
-							} else if (arg0?.path) {
-								folderPath = arg0.path;
-							}
-
-							if (!folderPath) return sortedChildren;
-
-							// @ts-ignore - plugin is accessed from outside context
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- Obsidian API is untyped
-							const windowAsAny = window as unknown as { folderLimitPluginStates?: Record<string, boolean>, folderLimitPluginLimit?: number };
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- Obsidian API is untyped
-							const showAll = windowAsAny.folderLimitPluginStates?.[folderPath];
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- Obsidian API is untyped
-							const limit = windowAsAny.folderLimitPluginLimit || 5;
-							
-							// If the folder exceeds the limit and the user hasn't toggled "show all"
-							if (sortedChildren.length > limit) {
-								const filtered = sortedChildren.filter((vEl: PathVirtualElement, index: number) => {
-									if (index >= limit && !showAll) {
-										// Tell Obsidian's virtual list renderer to skip this item entirely
-										if (vEl.info) vEl.info.hidden = true;
-										return false; 
-									}
-									// Ensure items are visible otherwise
-									if (vEl.info) vEl.info.hidden = false;
-									return true;
-								});
-								
-								return filtered;
-							} else {
-								return sortedChildren;
-							}
-						} catch (error) {
-							// Failsafe: if Obsidian changes its internal API structure, 
-							// we catch the error to prevent the file explorer from crashing.
-							console.warn("Folder Limit Plugin: Failed to process folder items", error);
-							return sortedChildren;
-						}
-					};
-				}
-			})
-		);
-
-		this.fileExplorerPatched = true;
-		return true;
-	}
-	
-	/**
-	 * Triggers Obsidian to resort and redraw the file explorer tree.
-	 */
-	triggerSort() {
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- Obsidian API is untyped
-		const view = this.getFileExplorerView() as { requestSort?: () => void };
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call -- Obsidian API is untyped
-		if (view && typeof view.requestSort === 'function') {
-			// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call -- Obsidian API is untyped
-			view.requestSort();
-		}
-	}
-
-	async loadSettings() {
-		const savedData = (await this.loadData()) as unknown;
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			savedData as Partial<FolderLimitSettings>
-		);
-		// Update global workaround for the monkey patch
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-		(window as unknown as { folderLimitPluginLimit: number }).folderLimitPluginLimit = this.settings.limit;
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-		(window as unknown as { folderLimitPluginStates: Record<string, boolean> }).folderLimitPluginStates = this.folderStates;
-	}
-
-	async saveSettings() {
-		await this.saveData(this.settings);
-		// eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Obsidian API is untyped
-		(window as unknown as { folderLimitPluginLimit: number }).folderLimitPluginLimit = this.settings.limit;
-		this.triggerSort();
-	}
+    async saveSettings() {
+        await this.saveData(this.settings);
+        this.initPatch();
+        this.triggerSort();
+    }
 }
