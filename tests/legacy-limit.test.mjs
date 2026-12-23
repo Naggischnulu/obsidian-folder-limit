@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+import {buildSync} from "esbuild";
+const js=buildSync({entryPoints:["src/legacy-limit.ts"],bundle:true,write:false,format:"esm"}).outputFiles[0].text;
+const {LegacyLimit}=await import("data:text/javascript;base64,"+Buffer.from(js).toString("base64"));
+const rows=(path,n)=>Array.from({length:n},(_,i)=>({file:{path:path+"/"+i,parent:{path}}, info:{}}));
+let a=rows("A",8), root=rows("/",9);
+a[1].file.children=[]; a[7].info.hidden=true;
+const l=new LegacyLimit(), expanded=new Set();
+assert.equal(l.project(a,"A",5,expanded).length,5);
+assert(a[5].info.hidden);assert(a[6].info.hidden);
+assert.equal(l.project(root,"/",5,expanded).length,5);
+expanded.add("A");
+assert.equal(l.project(a,"A",5,expanded).length,8);
+assert(!a[5].info.hidden&&!a[6].info.hidden&&a[7].info.hidden);
+expanded.delete("A");assert.equal(l.project(a,"A",2,expanded).length,2);
+l.clear();assert(a.slice(0,7).every(v=>v.info.hidden!==true));assert(a[7].info.hidden);
+assert(root.every(v=>v.info.hidden!==true));
+console.log("PASS traditional Folder Limit mode: root, subfolders, expanded folders, limits and flag restoration");

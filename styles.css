@@ -1,1 +1,42 @@
-/* Plugin styles (currently unused as we moved to a context menu approach) */
+.folder-scroll-range {
+    flex: 0 0 auto;
+    margin-inline-start: auto;
+    padding: 0 4px;
+    border-radius: 4px;
+    font-size: var(--font-ui-smaller, 11px);
+    line-height: 1.5;
+    color: var(--text-muted);
+    background: var(--background-modifier-hover);
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+body > .folder-scroll-track {
+    position: fixed;
+    width: 9px;
+    z-index: 14;
+    cursor: default;
+    touch-action: none;
+    border-radius: 6px;
+    background: transparent;
+}
+body > .folder-scroll-track[hidden] { display: none !important; }
+.folder-scroll-track:hover, .folder-scroll-track.is-dragging, .folder-scroll-track:focus-visible {
+    background: var(--background-modifier-hover, rgba(128,128,128,0.10));
+}
+.folder-scroll-thumb {
+    position: absolute;
+    right: 2px;
+    width: 4px;
+    border-radius: 6px;
+    background: var(--scrollbar-thumb-bg, var(--text-muted, #888));
+    opacity: 0.55;
+    cursor: ns-resize;
+    touch-action: none;
+}
+.folder-scroll-track:hover .folder-scroll-thumb,
+.folder-scroll-track.is-dragging .folder-scroll-thumb,
+.folder-scroll-track:focus-visible .folder-scroll-thumb {
+    opacity: 0.95;
+    width: 6px;
+}

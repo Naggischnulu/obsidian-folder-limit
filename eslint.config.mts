@@ -5,6 +5,8 @@ import { globalIgnores, defineConfig } from 'eslint/config';
 export default defineConfig(
 	globalIgnores([
 		'node_modules',
+		'tests/**',
+		'local-settings-backup/**',
 		'dist',
 		'esbuild.config.mjs',
 		'version-bump.mjs',
